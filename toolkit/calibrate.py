@@ -17,6 +17,7 @@ swapping it swaps TPR and TNR and changes what precision means.
 import argparse
 import json
 import sys
+from math import sqrt
 from collections import Counter
 from dataclasses import dataclass
 
@@ -78,6 +79,42 @@ def metrics(c):
         "precision": ratio(c.tp, c.tp + c.fp),
         "counts": {"TP": c.tp, "TN": c.tn, "FP": c.fp, "FN": c.fn},
     }
+
+
+Z95 = 1.959964
+
+
+def wilson(k, n, z=Z95):
+    """Wilson score interval for k successes in n trials, as (lo, hi).
+
+    (p + z^2/2n -+ z*sqrt(p(1-p)/n + z^2/4n^2)) / (1 + z^2/n). Unlike the
+    plain normal interval it stays inside [0, 1] and is honest at small n
+    and at 0 or n successes. None when n is zero.
+    """
+    if not n:
+        return None
+    p = k / n
+    denom = 1 + z * z / n
+    centre = p + z * z / (2 * n)
+    half = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return max(0.0, (centre - half) / denom), min(1.0, (centre + half) / denom)
+
+
+def ci_lines(c):
+    """The four metrics with 95% Wilson bounds and their num/den."""
+    rows = [
+        ("TPR (recall)", c.tp, c.tp + c.fn),
+        ("TNR (specificity)", c.tn, c.tn + c.fp),
+        ("accuracy", c.tp + c.tn, c.tp + c.tn + c.fp + c.fn),
+        ("precision", c.tp, c.tp + c.fp),
+    ]
+    out = ["95% Wilson intervals"]
+    for name, num, den in rows:
+        ival = wilson(num, den)
+        value = _fmt(round(num / den, 4) if den else None)
+        bounds = "" if ival is None else " [%.4f, %.4f]" % ival
+        out.append("%s %s%s (%d/%d)" % (name.ljust(18), value, bounds, num, den))
+    return out
 
 
 def polarity(positive, labels):
@@ -190,7 +227,7 @@ def _parse_line(s, lineno):
     return pair
 
 
-def _read_input(path):
+def read_input(path):
     if path is None:
         data = sys.stdin.buffer.read()
         name = "<stdin>"
@@ -231,6 +268,9 @@ def main(argv=None):
     ap.add_argument("--positive", default="FAIL", metavar="LABEL",
                     help="the class treated as positive (default: FAIL); "
                          "state it next to any number you report")
+    ap.add_argument("--ci", action="store_true",
+                    help="after the usual output, print 95%% Wilson score "
+                         "intervals for TPR, TNR, accuracy and precision")
     args = ap.parse_args(argv)
 
     if args.file is None and sys.stdin.isatty():
@@ -240,7 +280,7 @@ def main(argv=None):
               "(or pipe label pairs on stdin)", file=sys.stderr)
         return 1
     try:
-        pairs = parse_pairs(_read_input(args.file))
+        pairs = parse_pairs(read_input(args.file))
     except DataError as e:
         print("calibrate.py: %s" % e, file=sys.stderr)
         return 2
@@ -260,6 +300,8 @@ def main(argv=None):
     print("%s %s" % ("accuracy".ljust(18), _fmt(m["accuracy"])))
     print("%s %s" % ("precision".ljust(18), _fmt(m["precision"])))
     print(bias_line(c, positive, labels))
+    if args.ci:
+        print("\n".join(ci_lines(c)))
     return 0
 
 
